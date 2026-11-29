@@ -191,6 +191,34 @@ const pep503 = (name) => name.replace(/[-_.]+/g, "-").toLowerCase();
 // 2.4.0's bare-name form does not reach one nested under the scanned directory.
 export const SCAN_EXCLUDES = [".external_modules", ".terraform"];
 
+// Files under an excluded directory that git tracks are the project's own: it can commit its
+// lockfiles under .external_modules/. Excluded by name alone, those were left out of the scan and
+// nothing said so. They are read here, one by one, with -L, which osv-scanner 2.4.0 accepts for these
+// names (package.json, Cargo.toml and pyproject.toml have no extractor of their own, as in a walk).
+const LOCKFILE_NAMES = /^(?:package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lock|poetry\.lock|pdm\.lock|uv\.lock|pylock(?:\.[^/]+)?\.toml|Pipfile\.lock|go\.mod|Cargo\.lock|Gemfile\.lock|composer\.lock|gradle\.lockfile|buildscript-gradle\.lockfile|packages\.lock\.json|packages\.config|pom\.xml|pubspec\.lock|mix\.lock|conan\.lock|renv\.lock|[^/]*requirements[^/]*\.txt|[^/]*\.(?:cs|fs|vb)proj)$/i;
+
+/**
+ * The lockfiles git tracks in `dir` under a directory the scan excludes, as absolute paths, or [] when
+ * it is not a git repository, git cannot answer, or a symlink leads out of it.
+ */
+export function trackedLockfiles(dir, run = spawnSync) {
+  // A hook running the scan sets GIT_DIR, GIT_INDEX_FILE and others for its own repository.
+  const env = { ...process.env };
+  for (const k of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR", "GIT_NAMESPACE"]) delete env[k];
+  const specs = SCAN_EXCLUDES.flatMap((d) => [`:(glob)${d}/**`, `:(glob)**/${d}/**`]);
+  const r = run("git", ["-C", dir, "ls-files", "-z", "--", ...specs], { encoding: "utf8", env, maxBuffer: 64 * 1024 * 1024 });
+  if (r.error || r.status !== 0) return [];
+  const root = realpathOrNull(dir);
+  return (r.stdout || "")
+    .split("\0")
+    .filter((f) => f && LOCKFILE_NAMES.test(path.posix.basename(f)))
+    .map((f) => path.join(dir, f))
+    .filter((f) => {
+      const real = realpathOrNull(f);
+      return real !== null && root !== null && (real === root || real.startsWith(root + path.sep));
+    });
+}
+
 /** The osv-scanner arguments that scan `dir`, the downloaded-module directories left out. */
 export function scanArgs(dir) {
   return ["scan", ...SCAN_EXCLUDES.map((d) => `--experimental-exclude=g:**/${d}`), "-r", dir, "--format", "json"];
@@ -343,6 +371,20 @@ server.tool(
     const read = readScan(scan.status, scan.stdout, scan.stderr);
     if (read.error) {
       return { content: [{ type: "text", text: read.error }], isError: true };
+    }
+    // The lockfiles the project commits under an excluded directory, read one by one.
+    const own = [];
+    for (const file of trackedLockfiles(resolvedDir)) {
+      const r = spawnSync("osv-scanner", ["scan", "source", "--format", "json", "-L", file], { encoding: "utf8", maxBuffer: 50 * 1024 * 1024 });
+      const one = readScan(r.status, r.stdout, r.stderr);
+      if (one.error) {
+        return { content: [{ type: "text", text: `${path.relative(resolvedDir, file)} is committed under a directory the scan leaves out, and ${one.error}` }], isError: true };
+      }
+      if (one.parsed) own.push(...(one.parsed.results || []));
+    }
+    if (own.length) {
+      read.parsed = { ...(read.parsed || {}), results: [...(read.parsed?.results || []), ...own] };
+      read.noSources = false;
     }
     if (read.noSources) {
       // Not clean and not an error: nothing here is a file osv-scanner reads. Said in the report
