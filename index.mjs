@@ -182,6 +182,20 @@ const PYPROJECT_REQUIREMENT = new RegExp(String.raw`(?:^|[[,])\s*(["'])${PEP508_
 // packages under this name (2.4.0: `python_jose` in requirements.txt comes back `python-jose`).
 const pep503 = (name) => name.replace(/[-_.]+/g, "-").toLowerCase();
 
+// Directories that hold module sources a tool downloaded into the project, not the project's own
+// code: Checkov's --download-external-modules writes them to <terraform dir>/.external_modules/, and
+// `terraform init` to .terraform/modules/. Modules ship example applications with their own
+// lockfiles, so without this a gate run after Checkov reported the CVEs of terraform-aws-lambda's
+// examples/fixtures/python-app-uv/uv.lock as the project's. wolfproof's agent/skip-dirs.mjs skips
+// both in its own walks. A glob (`g:**/<dir>`) excludes the directory at any depth; osv-scanner
+// 2.4.0's bare-name form does not reach one nested under the scanned directory.
+export const SCAN_EXCLUDES = [".external_modules", ".terraform"];
+
+/** The osv-scanner arguments that scan `dir`, the downloaded-module directories left out. */
+export function scanArgs(dir) {
+  return ["scan", ...SCAN_EXCLUDES.map((d) => `--experimental-exclude=g:**/${d}`), "-r", dir, "--format", "json"];
+}
+
 export function directDependencies(dir) {
   const direct = new Set();
   let known = false;
@@ -319,7 +333,7 @@ server.tool(
       };
     }
 
-    const scan = spawnSync("osv-scanner", ["scan", "-r", resolvedDir, "--format", "json"], {
+    const scan = spawnSync("osv-scanner", scanArgs(resolvedDir), {
       encoding: "utf8",
       maxBuffer: 50 * 1024 * 1024,
     });

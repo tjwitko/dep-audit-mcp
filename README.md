@@ -31,6 +31,9 @@ imported directly, in the same write-up.
 
   It is not vendored and no advisory database is bundled — this server shells out to the real
   binary. If it is missing, the tool says so plainly rather than returning an empty result.
+  Version 2 or later: the scan leaves out `.external_modules/` and `.terraform/` at any depth, where
+  Checkov's `--download-external-modules` and `terraform init` put the module sources they download,
+  with `--experimental-exclude`, which 1.x does not have; on 1.x the scan fails and says so.
 
 ### Install
 
