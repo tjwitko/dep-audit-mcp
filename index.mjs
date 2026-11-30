@@ -4,7 +4,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { spawnSync } from "child_process";
-import { readFileSync, realpathSync } from "fs";
+import { readFileSync, readdirSync, realpathSync } from "fs";
 import path from "path";
 import { pathToFileURL } from "url";
 
@@ -191,32 +191,106 @@ const pep503 = (name) => name.replace(/[-_.]+/g, "-").toLowerCase();
 // 2.4.0's bare-name form does not reach one nested under the scanned directory.
 export const SCAN_EXCLUDES = [".external_modules", ".terraform"];
 
-// Files under an excluded directory that git tracks are the project's own: it can commit its
-// lockfiles under .external_modules/. Excluded by name alone, those were left out of the scan and
-// nothing said so. They are read here, one by one, with -L, which osv-scanner 2.4.0 accepts for these
-// names (package.json, Cargo.toml and pyproject.toml have no extractor of their own, as in a walk).
-const LOCKFILE_NAMES = /^(?:package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lock|poetry\.lock|pdm\.lock|uv\.lock|pylock(?:\.[^/]+)?\.toml|Pipfile\.lock|go\.mod|Cargo\.lock|Gemfile\.lock|composer\.lock|gradle\.lockfile|buildscript-gradle\.lockfile|packages\.lock\.json|packages\.config|pom\.xml|pubspec\.lock|mix\.lock|conan\.lock|renv\.lock|[^/]*requirements[^/]*\.txt|[^/]*\.(?:cs|fs|vb)proj)$/i;
+// What git tracks under an excluded directory is the project's own: it can commit its lockfiles there.
+// Excluded by name alone, those were left out of the scan and nothing said so. Such a directory is
+// walked as well, and only results for tracked files are kept. A walk and not a list of file names: a
+// list drops what osv-scanner reads and the list does not (gems.locked, stack.yaml.lock). In place and
+// not a copy: a requirements.txt there can name one outside (`-r ../../base.txt`).
+//
+// A hook running the scan sets the first six for its own repository; the rest change how the patterns
+// are read (with GIT_LITERAL_PATHSPECS=1 they match nothing).
+const GIT_ENV = [
+  "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+  "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS",
+];
 
 /**
- * The lockfiles git tracks in `dir` under a directory the scan excludes, as absolute paths, or [] when
- * it is not a git repository, git cannot answer, or a symlink leads out of it.
+ * The absolute paths git tracks under an excluded directory in `root`, or null when git cannot say. A
+ * submodule's files are listed when it is checked out; its directory alone is when it is not.
  */
-export function trackedLockfiles(dir, run = spawnSync) {
-  // A hook running the scan sets GIT_DIR, GIT_INDEX_FILE and others for its own repository.
+export function trackedDownloads(root, run = spawnSync) {
   const env = { ...process.env };
-  for (const k of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR", "GIT_NAMESPACE"]) delete env[k];
+  for (const k of GIT_ENV) delete env[k];
   const specs = SCAN_EXCLUDES.flatMap((d) => [`:(glob)${d}/**`, `:(glob)**/${d}/**`]);
-  const r = run("git", ["-C", dir, "ls-files", "-z", "--", ...specs], { encoding: "utf8", env, maxBuffer: 64 * 1024 * 1024 });
-  if (r.error || r.status !== 0) return [];
-  const root = realpathOrNull(dir);
-  return (r.stdout || "")
-    .split("\0")
-    .filter((f) => f && LOCKFILE_NAMES.test(path.posix.basename(f)))
-    .map((f) => path.join(dir, f))
-    .filter((f) => {
-      const real = realpathOrNull(f);
-      return real !== null && root !== null && (real === root || real.startsWith(root + path.sep));
-    });
+  const r = run("git", ["-C", root, "ls-files", "--recurse-submodules", "-z", "--", ...specs], { encoding: "utf8", env, maxBuffer: 64 * 1024 * 1024 });
+  if (r.error || r.status !== 0) return null;
+  return new Set((r.stdout || "").split("\0").filter(Boolean).map((f) => path.join(root, f)));
+}
+
+const listDir = (dir) => {
+  try {
+    return readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+};
+
+/**
+ * The excluded directories in `dir`: { starts, excludes, owns, skippedByName }. `starts` are the ones
+ * holding a file git tracks, `excludes` the directories under those that hold none, `owns(path)`
+ * whether a file is tracked, and `skippedByName` the directories left out with git not asked or not
+ * answering. A symlinked directory is not entered, as osv-scanner's own walk does not.
+ */
+export function downloadedModules(dir, run = spawnSync) {
+  const root = realpathOrNull(dir) ?? dir;
+  const found = [];
+  const find = (d) => {
+    for (const e of listDir(d)) {
+      if (!e.isDirectory() || e.name === ".git" || e.name === "node_modules") continue;
+      const full = path.join(d, e.name);
+      if (SCAN_EXCLUDES.includes(e.name)) found.push(full);
+      else find(full);
+    }
+  };
+  find(root);
+  const none = { starts: [], excludes: [], owns: () => false, skippedByName: [] };
+  if (!found.length) return none;
+  const tracked = trackedDownloads(root, run);
+  if (tracked === null) return { ...none, skippedByName: found.map((f) => path.relative(root, f)) };
+  const holding = new Set();
+  for (const f of tracked) for (let d = path.dirname(f); !holding.has(d) && path.dirname(d) !== d; d = path.dirname(d)) holding.add(d);
+  // A submodule that is not checked out is tracked as its directory, and so is everything in it.
+  const owns = (p) => {
+    for (let d = p; ; d = path.dirname(d)) {
+      if (tracked.has(d)) return true;
+      if (d === root || path.dirname(d) === d) return false;
+    }
+  };
+  const excludes = [];
+  const split = (d) => {
+    if (tracked.has(d)) return;
+    if (!holding.has(d)) excludes.push(d);
+    else for (const e of listDir(d)) if (e.isDirectory() && e.name !== ".git") split(path.join(d, e.name));
+  };
+  const starts = found.filter((d) => holding.has(d) || tracked.has(d));
+  starts.forEach(split);
+  return { starts, excludes, owns, skippedByName: [] };
+}
+
+/**
+ * Scan the excluded directories that hold tracked files: { results } for those files, or { error }.
+ * --no-ignore because a file committed over a .gitignore is the project's; what is not tracked is
+ * dropped from the results. osv-scanner exits 0 or 1 past a lockfile it could not read when another
+ * was read, so a tracked one is found in what it printed. It splits --experimental-exclude at a comma,
+ * so a path holding one is walked, and its results dropped.
+ */
+export function scanTracked({ starts, excludes, owns }, run = spawnSync) {
+  if (!starts.length) return { results: [] };
+  const args = ["scan", "--no-ignore", ...excludes.filter((d) => !d.includes(",")).map((d) => `--experimental-exclude=${d}`), "-r", ...starts, "--format", "json"];
+  const r = run("osv-scanner", args, { encoding: "utf8", maxBuffer: 50 * 1024 * 1024 });
+  const failed = [];
+  for (const m of (r.stderr || "").matchAll(/^Error during extraction: \([^)]*\) (.+)$/gm)) {
+    // `<path without its leading slash>: <why>`; a path may hold a colon.
+    const line = m[1].startsWith("/") ? m[1] : `/${m[1]}`;
+    for (let i = line.indexOf(": "); i !== -1; i = line.indexOf(": ", i + 1)) {
+      const file = line.slice(0, i);
+      if (owns(file)) failed.push(`${file}: ${line.slice(i + 2)}`);
+    }
+  }
+  if (failed.length) return { error: `osv-scanner could not read a lockfile committed under a directory of downloaded modules: ${[...new Set(failed)].join("; ")}` };
+  const read = readScan(r.status, r.stdout, r.stderr);
+  if (read.error) return { error: `the scan of the files committed under ${starts.join(", ")} failed: ${read.error}` };
+  return { results: (read.parsed?.results || []).filter((x) => x.source?.path && owns(x.source.path)) };
 }
 
 /** The osv-scanner arguments that scan `dir`, the downloaded-module directories left out. */
@@ -372,16 +446,14 @@ server.tool(
     if (read.error) {
       return { content: [{ type: "text", text: read.error }], isError: true };
     }
-    // The lockfiles the project commits under an excluded directory, read one by one.
-    const own = [];
-    for (const file of trackedLockfiles(resolvedDir)) {
-      const r = spawnSync("osv-scanner", ["scan", "source", "--format", "json", "-L", file], { encoding: "utf8", maxBuffer: 50 * 1024 * 1024 });
-      const one = readScan(r.status, r.stdout, r.stderr);
-      if (one.error) {
-        return { content: [{ type: "text", text: `${path.relative(resolvedDir, file)} is committed under a directory the scan leaves out, and ${one.error}` }], isError: true };
-      }
-      if (one.parsed) own.push(...(one.parsed.results || []));
-    }
+    // The lockfiles the project commits under an excluded directory.
+    const modules = downloadedModules(resolvedDir);
+    const tracked = scanTracked(modules);
+    if (tracked.error) return { content: [{ type: "text", text: tracked.error }], isError: true };
+    const own = tracked.results;
+    const skippedByName = modules.skippedByName.length
+      ? { skippedByName: { directories: modules.skippedByName, why: "git did not say which files here are the project's own, so these directories were left out by name and nothing in them was scanned" } }
+      : {};
     if (own.length) {
       read.parsed = { ...(read.parsed || {}), results: [...(read.parsed?.results || []), ...own] };
       read.noSources = false;
@@ -398,6 +470,7 @@ server.tool(
           "requirements*.txt, go.mod and pom.xml — package.json, Cargo.toml, pyproject.toml, Pipfile, " +
           "build.gradle, Gemfile and composer.json are read only through their lockfiles. If this " +
           "project declares dependencies, none of them was checked: commit a lockfile.",
+        ...skippedByName,
         findings: [],
       };
       return { content: [{ type: "text", text: JSON.stringify(report, null, 2) }] };
@@ -447,6 +520,7 @@ server.tool(
       directPackages,
       unclassifiedFindings: unclassified.length,
       guidance,
+      ...skippedByName,
       findings,
     };
 
