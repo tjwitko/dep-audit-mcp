@@ -205,16 +205,24 @@ const GIT_ENV = [
 ];
 
 /**
- * The absolute paths git tracks under an excluded directory in `root`, or null when git cannot say. A
+ * A path as it is compared. A file's name on disk can differ from the one git lists and be the same
+ * file: macOS finds a name in another case or Unicode form (A.py committed and a.py on disk, an "é"
+ * composed in git and decomposed on disk), and git status is clean. Two names that fold together on a
+ * system that tells them apart are both read, which is the safe direction.
+ */
+const foldPath = (p) => p.normalize("NFD").toUpperCase().toLowerCase().normalize("NFC");
+
+/**
+ * The absolute paths git tracks under an excluded directory in `root`, folded, or null when git cannot say. A
  * submodule's files are listed when it is checked out; its directory alone is when it is not.
  */
 export function trackedDownloads(root, run = spawnSync) {
   const env = { ...process.env };
   for (const k of GIT_ENV) delete env[k];
-  const specs = SCAN_EXCLUDES.flatMap((d) => [`:(glob)${d}/**`, `:(glob)**/${d}/**`]);
+  const specs = SCAN_EXCLUDES.flatMap((d) => [`:(glob,icase)${d}/**`, `:(glob,icase)**/${d}/**`]);
   const r = run("git", ["-C", root, "ls-files", "--recurse-submodules", "-z", "--", ...specs], { encoding: "utf8", env, maxBuffer: 64 * 1024 * 1024 });
   if (r.error || r.status !== 0) return null;
-  return new Set((r.stdout || "").split("\0").filter(Boolean).map((f) => path.join(root, f)));
+  return new Set((r.stdout || "").split("\0").filter(Boolean).map((f) => foldPath(path.join(root, f))));
 }
 
 const listDir = (dir) => {
@@ -252,17 +260,17 @@ export function downloadedModules(dir, run = spawnSync) {
   // A submodule that is not checked out is tracked as its directory, and so is everything in it.
   const owns = (p) => {
     for (let d = p; ; d = path.dirname(d)) {
-      if (tracked.has(d)) return true;
+      if (tracked.has(foldPath(d))) return true;
       if (d === root || path.dirname(d) === d) return false;
     }
   };
   const excludes = [];
   const split = (d) => {
-    if (tracked.has(d)) return;
-    if (!holding.has(d)) excludes.push(d);
+    if (tracked.has(foldPath(d))) return;
+    if (!holding.has(foldPath(d))) excludes.push(d);
     else for (const e of listDir(d)) if (e.isDirectory() && e.name !== ".git") split(path.join(d, e.name));
   };
-  const starts = found.filter((d) => holding.has(d) || tracked.has(d));
+  const starts = found.filter((d) => holding.has(foldPath(d)) || tracked.has(foldPath(d)));
   starts.forEach(split);
   return { starts, excludes, owns, skippedByName: [] };
 }

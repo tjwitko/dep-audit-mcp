@@ -231,3 +231,22 @@ test("a committed gems.locked is scanned and an untracked one is not, through th
     assert.ok(JSON.parse(r.text).findings.some((f) => f.package === "jinja2"), r.text)
   );
 });
+
+// On macOS a committed file can be on disk under another case or Unicode form than git lists, with a
+// clean git status. Where names are told apart, the two are two files and both are read.
+test("a committed file whose name on disk differs in case or Unicode form is the project's own", () => {
+  const E = "\u00e9";
+  for (const [committed, onDisk] of [
+    [".external_modules/App/gems.locked", ".external_modules/app/gems.locked"],
+    [`.external_modules/${E.normalize("NFC")}/gems.locked`, `.external_modules/${E.normalize("NFD")}/gems.locked`],
+    [`.external_modules/${E.normalize("NFD")}/gems.locked`, `.external_modules/${E.normalize("NFC")}/gems.locked`],
+    ["App/.External_Modules/gems.locked", "app/.external_modules/gems.locked"],
+  ]) {
+    project({ tracked: { [committed]: NO_PACKAGES } }, (dir, { write }) => {
+      rmSync(path.join(dir, committed.split("/")[0]), { recursive: true });
+      write(dir, { [onDisk]: NO_PACKAGES });
+      const d = downloadedModules(dir);
+      assert.deepEqual([d.starts.length, d.excludes, d.owns(path.join(dir, onDisk))], [1, [], true], committed);
+    });
+  }
+});
