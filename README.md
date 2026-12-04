@@ -41,7 +41,7 @@ imported directly, in the same write-up.
 ### Install
 
 ```bash
-npm install --save-dev github:tjwitko/dep-audit-mcp#v1.1.0
+npm install --save-dev github:tjwitko/dep-audit-mcp#v1.2.0
 ```
 
 ### Register it with an MCP client
