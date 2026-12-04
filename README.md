@@ -67,7 +67,7 @@ npm install --save-dev github:tjwitko/dep-audit-mcp#v1.1.0
 | parameter | required | default | description |
 |---|---|---|---|
 | `directory` | yes | — | Path to scan, resolved within `SCAN_ROOT`. Manifests and lockfiles are found recursively; you never name the ecosystem. |
-| `severity_threshold` | no | `"high"` | Lowest severity included in `findings`: `low`, `moderate`, `high`, `critical`. Counts always cover every severity regardless. |
+| `severity_threshold` | no | `"high"` | Lowest severity included in `findings`: `low`, `moderate`, `high`, `critical`. An advisory with no score is included at every threshold, marked `unscored`. Counts always cover every severity regardless. |
 
 Returns JSON:
 
@@ -80,6 +80,7 @@ Returns JSON:
   "directFindings": 1,
   "directPackages": ["github.com/lib/pq"],
   "unclassifiedFindings": 0,
+  "unscoredFindings": 0,
   "guidance": "1 of 3 finding(s) are in packages this project DECLARES ITSELF …",
   "findings": [
     {
@@ -98,6 +99,11 @@ Returns JSON:
 
 Severity is banded from the raw CVSS score using the standard FIRST.org ranges — ≥9.0 critical,
 ≥7.0 high, ≥4.0 moderate, >0 low, otherwise unknown.
+
+An advisory with no score, or in no scored group, is in `findings` whatever the threshold, with
+`"unscored": true`, and `unscoredFindings` counts them. No score is not a low one: the Go
+vulnerability database scores nothing, so a Go module's advisories with no reviewed GitHub advisory
+have none, however severe. They used to be counted in `counts.unknown` and returned in no list.
 
 ---
 
