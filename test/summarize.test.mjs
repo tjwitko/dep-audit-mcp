@@ -23,8 +23,8 @@ test("CVSS bands match the FIRST.org boundaries exactly", () => {
   assert.equal(severityBand("0.1"), "low");
 });
 
-// An unscored vulnerability is real and must not be dropped or promoted; it lands in `unknown`
-// so a reader can see it exists without it silently becoming blocking.
+// An unscored vulnerability is real and must not be dropped or promoted to a score; it lands in
+// `unknown`, marked `unscored`, and check_dependencies returns it at every threshold (unscored.test.mjs).
 test("unscored and malformed severities are unknown, not low and not critical", () => {
   for (const v of ["0", "0.0", "", null, undefined, "n/a", "HIGH"]) {
     assert.equal(severityBand(v), "unknown", `for ${JSON.stringify(v)}`);

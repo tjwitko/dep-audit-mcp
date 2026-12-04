@@ -93,7 +93,11 @@ export function summarizeFindings(osvResult) {
   for (const resultItem of osvResult.results) {
     for (const pkg of resultItem.packages || []) {
       result.packagesWithFindings++;
-      for (const group of pkg.groups || []) {
+      // A vulnerability in no group has no severity at all, as one in a group with none: it is
+      // banded with them, not dropped.
+      const grouped = new Set((pkg.groups || []).flatMap((g) => g.ids || []));
+      const ungrouped = (pkg.vulnerabilities || []).filter((v) => v?.id && !grouped.has(v.id)).map((v) => v.id);
+      for (const group of [...(pkg.groups || []), ...(ungrouped.length ? [{ ids: ungrouped }] : [])]) {
         const band = severityBand(group.max_severity);
         for (const groupId of group.ids || []) {
           const vulnerability = (pkg.vulnerabilities || []).find((v) => v.id === groupId);
@@ -120,6 +124,8 @@ export function summarizeFindings(osvResult) {
             summary: vulnerability.summary,
             cvssScore: group.max_severity,
             fixedVersion,
+            // No score is not a low one: the caller is told, and decides (see check_dependencies).
+            ...(band === "unknown" ? { unscored: true } : {}),
           });
         }
       }
@@ -408,6 +414,7 @@ server.tool(
       .optional()
       .describe(
         "Minimum severity to include in the returned findings list (default \"high\"). " +
+          "An advisory with no severity score is included at every threshold, marked unscored. " +
           "Summary counts are always reported for every severity regardless of this threshold."
       ),
   },
@@ -487,7 +494,10 @@ server.tool(
 
     const summary = summarizeFindings(parsed);
     const includedSeverities = SEVERITY_THRESHOLDS.slice(thresholdIndex);
-    const findings = includedSeverities.flatMap((sev) => summary[sev] || []);
+    // An advisory with no score is returned at every threshold, marked `unscored`: it is not shown to
+    // be below any of them. The Go vulnerability database scores nothing, so a Go module's advisories
+    // were all here, counted in `counts.unknown` and in no list a caller read.
+    const findings = [...includedSeverities.flatMap((sev) => summary[sev] || []), ...summary.unknown];
 
     const counts = Object.fromEntries(
       [...SEVERITY_THRESHOLDS, "unknown"].map((sev) => [sev, (summary[sev] || []).length])
@@ -527,6 +537,7 @@ server.tool(
       directFindings: directFindings.length,
       directPackages,
       unclassifiedFindings: unclassified.length,
+      unscoredFindings: summary.unknown.length,
       guidance,
       ...skippedByName,
       findings,
